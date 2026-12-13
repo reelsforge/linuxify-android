@@ -1,0 +1,97 @@
+name: Release
+
+# Builds the app from its source repository so the build runs on this account.
+# The code is not copied here: it is checked out from the source repo on every run.
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Branch, tag or commit in the source repository to build'
+        required: true
+        default: 'main'
+      release_tag:
+        description: 'Release tag to publish, for example v0.1.0-alpha.23'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  EXPECTED_CERT_SHA256: 34f009a639f9f6d08d8225128fcd3a3ee9a2055da41128fa3f0f75766a56ac2d
+
+jobs:
+  build:
+    name: Build and check the release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: Bilal140202/linuxify-android
+          ref: ${{ github.event.inputs.source_ref || 'main' }}
+          token: ${{ secrets.SOURCE_READ_TOKEN || github.token }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore the release signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.LINUXIFY_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.LINUXIFY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.LINUXIFY_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.LINUXIFY_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then echo "::error::LINUXIFY_KEYSTORE_B64 is missing on this repository"; exit 1; fi
+          mkdir -p keystore
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/linuxify-release.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/linuxify-release.jks"
+            echo "storePassword=$STORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > keystore/keystore.properties
+
+      - name: Build the release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Check the release is signed with the app's own key
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "$APK" > certs.txt || { echo "::error::the release APK is not signed"; exit 1; }
+          cat certs.txt
+          tr -d ':' < certs.txt | tr 'A-Z' 'a-z' > certs.norm
+          grep -q "$EXPECTED_CERT_SHA256" certs.norm || { echo "::error::the APK is not signed with this app's key; refusing to go on"; exit 1; }
+          echo "signed with the app's own key"
+
+      - name: Package the release
+        run: |
+          mkdir -p release-assets
+          TAG_VER="${{ github.event.inputs.release_tag || github.ref_name }}"
+          cp "$(ls app/build/outputs/apk/release/*.apk | head -1)" "release-assets/linuxify-${TAG_VER}-release.apk"
+          cd release-assets && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: Linuxify ${{ github.event.inputs.release_tag || github.ref_name }}
+          files: |
+            release-assets/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
